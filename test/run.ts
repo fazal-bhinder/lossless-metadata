@@ -9,6 +9,7 @@
 import { readFileSync, writeFileSync, readdirSync, mkdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parseIso6709 } from '../src/formats/isobmff';
 import { readMetadata } from '../src/read';
 import { stripFile } from '../src/strip';
 import { verify } from '../src/verify';
@@ -230,6 +231,12 @@ console.log('\n── Detection ' + '─'.repeat(54));
     ['gps-loci.mp4', 'udta 3GPP loci atom'],
     ['gps-mdta-location.mp4', 'mdta key "location"'],
   ];
+  // ISO 6709 parser: padded, unpadded (non-conformant writers) and DDMMSS forms.
+  for (const [iso, lat, lon] of [['+40.7128-074.0060/', 40.7128, -74.006], ['+40.7128-74.0060/', 40.7128, -74.006],
+    ['+5.5-000.1278/', 5.5, -0.1278], ['+404243.5-0740027.1/', 40.7121, -74.0075]] as [string, number, number][]) {
+    const p = parseIso6709(iso);
+    ok(!!p && Math.abs(p.lat - lat) < 1e-3 && Math.abs(p.lon - lon) < 1e-3, `parseIso6709(${iso}) should give ${lat}, ${lon}`);
+  }
   for (const [name, form] of vidGps) {
     const f = load(name);
     const r = await readMetadata(f);

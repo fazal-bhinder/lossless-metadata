@@ -317,8 +317,9 @@ function ilstValue(buf: Uint8Array, item: Box): string {
   const data = readBoxes(buf, item.start + item.headerSize, item.end).find((b) => b.type === 'data');
   if (!data) return '';
   const at = data.start + data.headerSize;
+  if (at + 8 > data.end) return '';
   const kind = new DataView(buf.buffer, buf.byteOffset + at, 4).getUint32(0, false);
-  if (kind !== 1 || at + 8 > data.end) return ''; // only UTF-8 text values
+  if (kind !== 1) return ''; // only UTF-8 text values
   return utf8.decode(buf.subarray(at + 8, Math.min(data.end, at + 8 + 512))).replace(/\0+$/, '');
 }
 
@@ -340,7 +341,9 @@ function lociToIso6709(buf: Uint8Array, box: Box): string {
  * ISO 6709 "+DD.DDDD+DDD.DDDD[+alt]/" (also DDMM.MM and DDMMSS.S forms) to decimal degrees.
  */
 export function parseIso6709(s: string): { lat: number; lon: number; altitude?: number } | null {
-  const m = s.match(/([+-])(\d{2,6})(\.\d+)?([+-])(\d{3,7})(\.\d+)?(?:([+-]\d+(?:\.\d+)?))?/);
+  // Lat 1+ and lon 2+ integer digits: some writers drop ISO 6709's zero padding ("-74.0060"),
+  // which the previous parser accepted; padded DDMM/DDMMSS forms still parse by length.
+  const m = s.match(/([+-])(\d{1,6})(\.\d+)?([+-])(\d{2,7})(\.\d+)?(?:([+-]\d+(?:\.\d+)?))?/);
   if (!m) return null;
   const conv = (sign: string, int: string, frac = '', degDigits: number) => {
     const deg = Number(int.slice(0, degDigits));
