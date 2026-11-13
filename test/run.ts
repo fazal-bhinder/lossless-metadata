@@ -222,6 +222,28 @@ console.log('\n── Detection ' + '─'.repeat(54));
   const vid = await readMetadata(load('clip.mov'));
   ok(vid.tags.length > 0, 'video should surface QuickTime atoms');
   console.log(`  clip.mov               → ${vid.tags.length} atoms, GPS ${vid.gps?.display ?? 'none'}`);
+
+  // Video location in every common form. All four fixtures hold 40.7128 N, 74.0060 W.
+  const vidGps: [string, string][] = [
+    ['gps-iphone-mdta.mov', 'iPhone mdta key com.apple.quicktime.location.ISO6709'],
+    ['gps-xyz.mov', 'udta (c)xyz atom'],
+    ['gps-loci.mp4', 'udta 3GPP loci atom'],
+    ['gps-mdta-location.mp4', 'mdta key "location"'],
+  ];
+  for (const [name, form] of vidGps) {
+    const f = load(name);
+    const r = await readMetadata(f);
+    ok(Math.abs((r.gps?.lat ?? 0) - 40.7128) < 1e-4 && Math.abs((r.gps?.lon ?? 0) + 74.006) < 1e-4, `${name}: viewer must show lat/lon (${form})`);
+    if (name.includes('iphone') || name === 'gps-xyz.mov') ok(r.gps?.altitude === 12.5, `${name}: altitude from ISO 6709 should be 12.5`);
+    ok(r.tags.some((t) => t.id === 'GPSCoordinates' && t.category === 'location'), `${name}: must list a Location tag`);
+    ok(!isReportedClean(r), `${name}: must not be reported clean`);
+    const s = await stripFile(f, DEFAULT_STRIP_OPTIONS);
+    const out = await bytesOf(s.blob);
+    ok(!Buffer.from(out).includes('40.7128'), `${name}: coordinates must not survive the strip`);
+    const after = await readMetadata(new File([s.blob], name, { type: f.type }));
+    ok(!after.gps && !after.tags.some((t) => t.category === 'location'), `${name}: re-read must show no location`);
+    console.log(`  ${name.padEnd(24)} → ${r.gps?.display}, stripped clean`);
+  }
 }
 
 console.log('\n── C2PA-only files ' + '─'.repeat(48));

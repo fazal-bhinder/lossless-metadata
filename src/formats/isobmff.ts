@@ -284,25 +284,118 @@ const LABELS: Record<string, string> = {
   loci: 'LocationInformation',
 };
 
-/** QuickTime-style atoms plus iTunes `ilst` entries. */
+const utf8 = new TextDecoder('utf-8', { fatal: false });
+
+/** mdta key names (QuickTime `keys` box) worth a readable label. */
+function labelMdtaKey(key: string): string {
+  if (/ISO6709$/i.test(key) || /^location(-\w+)?$/i.test(key)) return 'GPSCoordinates';
+  const short = key.replace(/^com\.apple\.quicktime\./, '');
+  const map: Record<string, string> = {
+    make: 'Make', model: 'Model', software: 'Software', creationdate: 'CreationDate',
+  };
+  return map[short.toLowerCase()] ?? short;
+}
+
+/** `keys` box: FullBox, entry_count, then (size, namespace, name) entries. */
+function parseKeys(buf: Uint8Array, box: Box): string[] {
+  const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  const keys: string[] = [];
+  let p = box.start + box.headerSize + 4;
+  const count = p + 4 <= box.end ? dv.getUint32(p, false) : 0;
+  p += 4;
+  for (let i = 0; i < count && p + 8 <= box.end; i++) {
+    const size = dv.getUint32(p, false);
+    if (size < 8 || p + size > box.end) break;
+    keys.push(utf8.decode(buf.subarray(p + 8, p + size)));
+    p += size;
+  }
+  return keys;
+}
+
+/** Text of an `ilst` item: its `data` child is type(4) + locale(4) + value. */
+function ilstValue(buf: Uint8Array, item: Box): string {
+  const data = readBoxes(buf, item.start + item.headerSize, item.end).find((b) => b.type === 'data');
+  if (!data) return '';
+  const at = data.start + data.headerSize;
+  const kind = new DataView(buf.buffer, buf.byteOffset + at, 4).getUint32(0, false);
+  if (kind !== 1 || at + 8 > data.end) return ''; // only UTF-8 text values
+  return utf8.decode(buf.subarray(at + 8, Math.min(data.end, at + 8 + 512))).replace(/\0+$/, '');
+}
+
+/** 3GPP `loci`: lang, name\0, role, then 16.16 fixed-point lon, lat, alt. Returns an ISO 6709 string. */
+function lociToIso6709(buf: Uint8Array, box: Box): string {
+  const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  let p = box.start + box.headerSize + 4 + 2;
+  while (p < box.end && buf[p] !== 0) p++;
+  p += 2; // name terminator + role
+  if (p + 8 > box.end) return '';
+  const lon = dv.getInt32(p, false) / 65536;
+  const lat = dv.getInt32(p + 4, false) / 65536;
+  if (lat === 0 && lon === 0) return '';
+  const sign = (n: number) => (n < 0 ? '-' : '+');
+  return `${sign(lat)}${Math.abs(lat).toFixed(4).padStart(7, '0')}${sign(lon)}${Math.abs(lon).toFixed(4).padStart(8, '0')}/`;
+}
+
+/**
+ * ISO 6709 "+DD.DDDD+DDD.DDDD[+alt]/" (also DDMM.MM and DDMMSS.S forms) to decimal degrees.
+ */
+export function parseIso6709(s: string): { lat: number; lon: number; altitude?: number } | null {
+  const m = s.match(/([+-])(\d{2,6})(\.\d+)?([+-])(\d{3,7})(\.\d+)?(?:([+-]\d+(?:\.\d+)?))?/);
+  if (!m) return null;
+  const conv = (sign: string, int: string, frac = '', degDigits: number) => {
+    const deg = Number(int.slice(0, degDigits));
+    const min = int.length > degDigits ? Number(int.slice(degDigits, degDigits + 2)) : 0;
+    const sec = int.length > degDigits + 2 ? Number(int.slice(degDigits + 2)) : 0;
+    const f = frac ? Number('0' + frac) : 0;
+    // The fraction belongs to the last unit present.
+    const v = int.length > degDigits + 2 ? deg + min / 60 + (sec + f) / 3600
+      : int.length > degDigits ? deg + (min + f) / 60 : deg + f;
+    return sign === '-' ? -v : v;
+  };
+  const lat = conv(m[1], m[2], m[3], 2);
+  const lon = conv(m[4], m[5], m[6], 3);
+  if (Math.abs(lat) > 90 || Math.abs(lon) > 180) return null;
+  return m[7] ? { lat, lon, altitude: Number(m[7]) } : { lat, lon };
+}
+
+/** QuickTime-style atoms, iTunes `ilst` entries, mdta keyed items and 3GPP `loci`. */
 function collectAtomTags(
   buf: Uint8Array,
   start: number,
   end: number,
   out: { key: string; value: string }[],
 ): void {
-  for (const box of readBoxes(buf, start, end)) {
+  const boxes = readBoxes(buf, start, end);
+  const keys = boxes.filter((b) => b.type === 'keys').flatMap((b) => parseKeys(buf, b));
+  for (const box of boxes) {
     const name = box.type;
     if (name === 'meta') { collectAtomTags(buf, box.start + box.headerSize + 4, box.end, out); continue; }
-    if (name === 'ilst') { collectAtomTags(buf, box.start + box.headerSize, box.end, out); continue; }
-    if (name === 'hdlr' || name === 'free') continue;
+    if (name === 'ilst') {
+      for (const item of readBoxes(buf, box.start + box.headerSize, box.end)) {
+        const idx = new DataView(buf.buffer, buf.byteOffset + item.start + 4, 4).getUint32(0, false);
+        const value = ilstValue(buf, item);
+        if (!value) continue;
+        // mdta items are keyed by a 1-based index into `keys`; others by their own four-character code.
+        const key = keys.length && idx >= 1 && idx <= keys.length
+          ? labelMdtaKey(keys[idx - 1])
+          : LABELS[item.type] ?? item.type.replace(new RegExp(COPYRIGHT_SIGN, 'g'), '');
+        out.push({ key, value: value.slice(0, 200) });
+      }
+      continue;
+    }
+    if (name === 'keys' || name === 'hdlr' || name === 'free') continue;
+    if (name === 'loci') {
+      const iso = lociToIso6709(buf, box);
+      if (iso) out.push({ key: 'GPSCoordinates', value: iso });
+      continue;
+    }
 
     const payload = buf.subarray(
       box.start + box.headerSize,
       Math.min(box.end, box.start + box.headerSize + 512),
     );
     // Atom payloads carry small binary prefixes; keep only printable runs.
-    const decoded = new TextDecoder('utf-8', { fatal: false }).decode(payload);
+    const decoded = utf8.decode(payload);
     const text = (decoded.match(/[\x20-\x7e][\x20-\x7e\s]{2,}/g) ?? []).join(' ').trim();
     if (text.length > 2) {
       out.push({

@@ -7,7 +7,7 @@ import { scanPng } from './formats/png.js';
 import { scanWebp } from './formats/webp.js';
 import { scanGif } from './formats/gif.js';
 import { scanTiff } from './formats/tiff.js';
-import { scanHeif, scanMoov } from './formats/isobmff.js';
+import { scanHeif, scanMoov, parseIso6709 } from './formats/isobmff.js';
 import type { FormatId, GpsFix, MetadataReport, Tag } from './types.js';
 
 const LOSSLESS_FORMATS = new Set<FormatId>(['jpeg', 'png', 'webp', 'gif', 'tiff', 'heic', 'avif', 'mp4', 'mov']);
@@ -195,15 +195,10 @@ async function readVideo(file: File, base: MetadataReport): Promise<MetadataRepo
       collected.push(t);
       pushTag(tags, t.key, t.value, 'QuickTime');
     }
-    const coords = scan.tags.find((t) => t.key === 'GPSCoordinates');
-    if (coords) {
-      // ISO 6709, e.g. "+37.7749-122.4194+010.000/"
-      const m = coords.value.match(/([+-]\d+(?:\.\d+)?)([+-]\d+(?:\.\d+)?)/);
-      if (m) {
-        const lat = parseFloat(m[1]);
-        const lon = parseFloat(m[2]);
-        base.gps = { lat, lon, display: toDisplayGps(lat, lon) };
-      }
+    for (const t of scan.tags) {
+      if (t.key !== 'GPSCoordinates') continue;
+      const fix = parseIso6709(t.value); // ISO 6709, e.g. "+37.7749-122.4194+010.000/"
+      if (fix) { base.gps = { ...fix, display: toDisplayGps(fix.lat, fix.lon) }; break; }
     }
   }
 
